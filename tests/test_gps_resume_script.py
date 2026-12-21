@@ -12,12 +12,15 @@ symlink to a ``ttyACM0`` file, exactly the shape gpsd's own udev rule makes.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -121,7 +124,7 @@ def machine(tmp_path: Path) -> dict[str, Path]:
         tool.chmod(0o755)
         tools[name] = tool
     control = tmp_path / "gpsd.sock"
-    control.write_text("")
+    os.mknod(control, stat.S_IFSOCK | 0o600)
     runlog = tmp_path / "run" / "gps-resume.log"
     runlog.parent.mkdir()
     return {
@@ -152,6 +155,7 @@ def _argv(
     server: FakeGpsd | None,
     timeout: float = 2.0,
     data_window: float = 1.0,
+    settle_window: float = 0.0,
 ) -> list[str]:
     """The script's argv against the fake machine.
 
@@ -164,6 +168,8 @@ def _argv(
     """
     port = server.port if server is not None else 9
     return [
+        "--settle-window",
+        f"{settle_window:g}",
         "--data-window",
         f"{data_window:g}",
         "--cycle-pause",
@@ -280,7 +286,9 @@ def test_no_device_after_the_re_add_restarts_gpsd(
     server = FakeGpsd([[tty], [], alive(tty)])
     gpsd.append(server)
     assert script.main(_argv(machine, server, data_window=5.0)) == 0
-    assert _ran(machine)[-1].startswith("systemctl try-restart gpsd.service")
+    ran = _ran(machine)
+    assert ran[-2].startswith("systemctl try-restart gpsd.service")
+    assert ran[-1].startswith(f"gpsdctl add {tty}")
     assert "no device" in capsys.readouterr().out
 
 
@@ -298,12 +306,14 @@ def test_a_gpsd_that_does_not_answer_in_time_is_restarted(
         ["gpsdctl", "remove", tty],
         ["gpsdctl", "add", tty],
     ]
-    assert ran[-1].startswith("systemctl try-restart gpsd.service")
+    assert ran[-2].startswith("systemctl try-restart gpsd.service")
+    assert ran[-1].startswith(f"gpsdctl add {tty}")
     assert "no answer" in capsys.readouterr().out
 
 
 def test_nothing_listening_counts_as_no_answer(machine: dict[str, Path]) -> None:
     _receiver(machine["dev"])
+    tty = str(machine["dev"] / "ttyACM0")
     closed = socket.socket()
     closed.bind(("127.0.0.1", 0))
     port = closed.getsockname()[1]
@@ -311,7 +321,9 @@ def test_nothing_listening_counts_as_no_answer(machine: dict[str, Path]) -> None
     argv = _argv(machine, None)
     argv[argv.index("--gpsd-port") + 1] = str(port)
     assert script.main(argv) == 1  # nothing to watch either: silence
-    assert _ran(machine)[-1].startswith("systemctl try-restart gpsd.service")
+    ran = _ran(machine)
+    assert ran[-2].startswith("systemctl try-restart gpsd.service")
+    assert ran[-1].startswith(f"gpsdctl add {tty}")
 
 
 def test_a_failed_restart_fails_the_unit(machine: dict[str, Path], gpsd: list[FakeGpsd]) -> None:
@@ -322,9 +334,12 @@ def test_a_failed_restart_fails_the_unit(machine: dict[str, Path], gpsd: list[Fa
     assert script.main(_argv(machine, server)) == 1
 
 
-def test_a_failing_gpsdctl_is_logged_and_data_decides_the_exit(
+def test_a_failing_gpsdctl_add_restarts_and_fails_closed_when_still_failing(
     machine: dict[str, Path], gpsd: list[FakeGpsd], capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Finding R2-1 (X1): with a stale control socket where gpsdctl add fails
+    both initially and after restart, a local TCP 2947 listener answering
+    DEVICES + SKY must NOT make the helper exit 0."""
     _receiver(machine["dev"])
     machine["gpsdctl"].write_text(
         f'#!/bin/sh\necho "gpsdctl $*" >> {machine["log"]}\necho "no gpsd" >&2\nexit 1\n'
@@ -332,10 +347,63 @@ def test_a_failing_gpsdctl_is_logged_and_data_decides_the_exit(
     tty = str(machine["dev"] / "ttyACM0")
     server = FakeGpsd([[tty], [tty], alive(tty)])
     gpsd.append(server)
-    assert script.main(_argv(machine, server, data_window=5.0)) == 0
+    assert script.main(_argv(machine, server, data_window=5.0)) == 1
+    ran = _ran(machine)
+    assert any(line.startswith("systemctl try-restart gpsd.service") for line in ran)
+    assert server.asked == 1  # only initial ?DEVICES;; never entered watch()
     out = capsys.readouterr().out
     assert "failed: no gpsd" in out
-    assert server.asked == 3
+    assert "hammunition hardware park gps-receiver" in out
+
+
+def test_a_failing_initial_gpsdctl_add_recovers_when_restart_fixes_it(
+    machine: dict[str, Path], gpsd: list[FakeGpsd]
+) -> None:
+    """If initial gpsdctl add fails but systemctl try-restart fixes gpsd so
+    post-restart gpsdctl add succeeds, watch() runs and exits 0."""
+    _receiver(machine["dev"])
+    flag = machine["log"].parent / "restarted.flag"
+    machine["systemctl"].write_text(
+        f'#!/bin/sh\necho "systemctl $*" >> {machine["log"]}\n: > "{flag}"\nexit 0\n'
+    )
+    machine["systemctl"].chmod(0o755)
+    machine["gpsdctl"].write_text(
+        "#!/bin/sh\n"
+        f'echo "gpsdctl $*" >> {machine["log"]}\n'
+        f'if [ "$1" = "add" ] && [ ! -f "{flag}" ]; then echo "stale sock" >&2; exit 1; fi\n'
+        "exit 0\n"
+    )
+    machine["gpsdctl"].chmod(0o755)
+    tty = str(machine["dev"] / "ttyACM0")
+    server = FakeGpsd([[tty], alive(tty)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server, data_window=5.0)) == 0
+    ran = _ran(machine)
+    assert ran[-2].startswith("systemctl try-restart gpsd.service")
+    assert ran[-1].startswith(f"gpsdctl add {tty}")
+
+
+def test_post_cycle_failing_gpsdctl_add_does_not_trust_watch(
+    machine: dict[str, Path], usb: dict[str, object], gpsd: list[FakeGpsd]
+) -> None:
+    """In USB power-cycle escalation, if gpsdctl add fails after relist timeout,
+    a TCP 2947 SKY reply must NOT mark the receiver recovered."""
+    _receiver(machine["dev"])
+    tty = str(machine["dev"] / "ttyACM0")
+    count_file = machine["log"].parent / "add-count"
+    machine["gpsdctl"].write_text(
+        "#!/bin/sh\n"
+        f'echo "gpsdctl $*" >> {machine["log"]}\n'
+        'if [ "$1" = "add" ]; then\n'
+        f'  if [ -f "{count_file}" ]; then echo "socket broken" >&2; exit 1; fi\n'
+        f'  : > "{count_file}"\n'
+        "fi\n"
+        "exit 0\n"
+    )
+    machine["gpsdctl"].chmod(0o755)
+    server = FakeGpsd([[tty], [tty]], watches=[None, alive(tty)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server)) == 1
 
 
 def test_no_control_socket_means_no_gpsd_and_nothing_is_run(
@@ -643,8 +711,16 @@ def test_a_write_never_lands_outside_the_fake_tree(
 
 def test_the_real_write_goes_to_a_real_file(machine: dict[str, Path], tmp_path: Path) -> None:
     target = tmp_path / "authorized"
+    target.write_text("1")
     script.write_value(str(target), "0")
     assert target.read_text() == "0"
+
+
+def test_write_value_does_not_create_missing_file(tmp_path: Path) -> None:
+    missing = tmp_path / "authorized"
+    with pytest.raises(FileNotFoundError):
+        script.write_value(str(missing), "0")
+    assert not missing.exists()
 
 
 # ---- the log file beside the journal (issue #177) -------------------------
@@ -698,3 +774,677 @@ def test_a_log_path_that_is_a_symlink_is_not_followed(
     machine["runlog"].symlink_to(victim)
     assert script.main(_argv(machine, None)) == 0
     assert victim.read_text() == "keep"
+
+
+# ---- issue #446: post-restart re-add, tty re-resolution, power/control, settle, hardening ----
+
+
+def test_restart_waits_for_control_socket_and_reregisters_receivers(
+    machine: dict[str, Path], gpsd: list[FakeGpsd]
+) -> None:
+    """After systemctl try-restart gpsd.service, wait for gpsd.sock to return,
+    re-discover receivers and run gpsdctl add before entering watch()."""
+    _receiver(machine["dev"])
+    tty0 = str(machine["dev"] / "ttyACM0")
+    tty1 = str(machine["dev"] / "ttyACM1")
+    control = machine["control"]
+    dev = machine["dev"]
+    machine["systemctl"].write_text(
+        "#!/bin/sh\n"
+        f'echo "systemctl $*" >> {machine["log"]}\n'
+        f'rm -f "{control}"\n'
+        f'"{sys.executable}" -c '
+        f"'import os, stat, time; time.sleep(0.1); "
+        f'os.mknod("{control}", stat.S_IFSOCK | 0o600)\' &\n'
+        f'rm -f "{dev / "gps0"}" "{tty0}"\n'
+        f': > "{tty1}"\n'
+        f'ln -s ttyACM1 "{dev / "gps0"}"\n'
+        "exit 0\n"
+    )
+    machine["systemctl"].chmod(0o755)
+    server = FakeGpsd([[tty0], [], alive(tty1)])
+    gpsd.append(server)
+    argv = _argv(machine, server, data_window=5.0)
+    argv[argv.index("--relist-window") + 1] = "2.0"
+    assert script.main(argv) == 0
+    ran = _ran(machine)
+    assert ran[-2].startswith("systemctl try-restart gpsd.service")
+    assert ran[-1].startswith(f"gpsdctl add {tty1}")
+
+
+def test_restart_skips_reregister_when_control_socket_never_returns(
+    machine: dict[str, Path], gpsd: list[FakeGpsd], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fail closed when --control-socket never returns after try-restart, even
+    if a local listener on TCP 2947 answers with a SKY report."""
+    _receiver(machine["dev"])
+    tty = str(machine["dev"] / "ttyACM0")
+    control = machine["control"]
+    machine["systemctl"].write_text(
+        f'#!/bin/sh\necho "systemctl $*" >> {machine["log"]}\nrm -f "{control}"\nexit 0\n'
+    )
+    machine["systemctl"].chmod(0o755)
+    server = FakeGpsd([[tty], [], alive(tty)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server, data_window=5.0)) == 1
+    ran = _ran(machine)
+    assert ran[-1].startswith("systemctl try-restart gpsd.service")
+    assert server.asked == 2  # never entered watch() on an unverified socket
+    out = capsys.readouterr().out
+    assert "did not reappear" in out
+    assert "hammunition hardware park gps-receiver" in out
+
+
+def test_restart_fails_closed_when_control_socket_is_replaced_by_symlink(
+    machine: dict[str, Path],
+    gpsd: list[FakeGpsd],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _receiver(machine["dev"])
+    tty = str(machine["dev"] / "ttyACM0")
+    control = machine["control"]
+    real_sock = tmp_path / "other.sock"
+    os.mknod(real_sock, stat.S_IFSOCK | 0o600)
+    machine["systemctl"].write_text(
+        f'#!/bin/sh\necho "systemctl $*" >> {machine["log"]}\n'
+        f'rm -f "{control}"\nln -s "{real_sock}" "{control}"\nexit 0\n'
+    )
+    machine["systemctl"].chmod(0o755)
+    server = FakeGpsd([[tty], [], alive(tty)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server, data_window=5.0)) == 1
+    assert server.asked == 2
+    assert "refused after restart" in capsys.readouterr().out
+
+
+def test_fallback_restart_in_escalation_reregisters_and_recovers(
+    machine: dict[str, Path],
+    usb: dict[str, object],
+    gpsd: list[FakeGpsd],
+) -> None:
+    """When USB cycle is unavailable, fallback try-restart re-adds the receiver
+    and repeats watch() so recovery succeeds when gpsd comes back alive."""
+    device = usb["device"]
+    assert isinstance(device, Path)
+    (device / "authorized").unlink()
+    _receiver(machine["dev"])
+    tty = str(machine["dev"] / "ttyACM0")
+    server = FakeGpsd([[tty], [tty]], watches=[None, alive(tty)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server)) == 0
+    ran = _ran(machine)
+    assert ran[-2].startswith("systemctl try-restart gpsd.service")
+    assert ran[-1].startswith(f"gpsdctl add {tty}")
+
+
+def test_usb_power_cycle_resolves_reenumerated_tty_via_sysfs_when_link_is_stale(
+    machine: dict[str, Path],
+    usb: dict[str, object],
+    gpsd: list[FakeGpsd],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When authorized=0->1 causes the kernel to assign ttyACM1 while /dev/gps0
+    is still dangling on ttyACM0, the script resolves ttyACM1 under the cycled
+    USB device's sysfs tree, adds ttyACM1 and watches ttyACM1."""
+    _receiver(machine["dev"], 0, "ttyACM0")
+    tty0 = str(machine["dev"] / "ttyACM0")
+    tty1 = str(machine["dev"] / "ttyACM1")
+    iface = usb["iface"]
+    assert isinstance(iface, Path)
+    writes: list[tuple[str, str]] = []
+
+    def fake_write(path: str, value: str) -> None:
+        writes.append((path, value))
+        if value == "0":
+            (machine["dev"] / "ttyACM0").unlink(missing_ok=True)
+        elif value == "1":
+            (machine["dev"] / "ttyACM1").write_text("")
+            (iface / "tty" / "ttyACM1").mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(script, "write_value", fake_write)
+    server = FakeGpsd([[tty0], [tty0]], watches=[None, alive(tty1)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server)) == 0
+    post_cycle = _ran(machine)[2:]
+    assert any(line.startswith(f"gpsdctl add {tty1}") for line in post_cycle)
+    assert not any(tty0 in line for line in post_cycle)
+    out = capsys.readouterr().out
+    assert "re-enumerated as ttyACM1" in out
+
+
+def test_usb_power_cycle_resolves_two_level_usb_serial_tty_and_prefers_original_interface(
+    machine: dict[str, Path],
+    gpsd: list[FakeGpsd],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Composite USB device with 2-level usb-serial sysfs layout: prefer the
+    original interface's new tty (ttyUSB2 under 3-5.1:1.2/ttyUSB2/tty/ttyUSB2)
+    instead of a sibling interface's ttyUSB0."""
+    sysfs = machine["sysfs"]
+    device = sysfs / "devices" / "pci0000:00" / "3-5" / "3-5.1"
+    other_iface = device / "3-5.1:1.0"
+    gps_iface = device / "3-5.1:1.2"
+    (other_iface / "ttyUSB0" / "tty" / "ttyUSB0").mkdir(parents=True)
+    (gps_iface / "ttyUSB1").mkdir(parents=True)
+    (device / "idVendor").write_text("1546\n")
+    (device / "idProduct").write_text("01a9\n")
+    (device / "authorized").write_text("1\n")
+    tty_class = sysfs / "class" / "tty" / "ttyUSB1"
+    tty_class.mkdir(parents=True)
+    (tty_class / "device").symlink_to(gps_iface / "ttyUSB1")
+    (machine["dev"] / "ttyUSB0").write_text("")
+    _receiver(machine["dev"], 0, "ttyUSB1")
+    tty1 = str(machine["dev"] / "ttyUSB1")
+    tty2 = str(machine["dev"] / "ttyUSB2")
+
+    def fake_write(path: str, value: str) -> None:
+        if value == "0":
+            (machine["dev"] / "ttyUSB1").unlink(missing_ok=True)
+        elif value == "1":
+            (machine["dev"] / "ttyUSB2").write_text("")
+            (gps_iface / "ttyUSB2" / "tty" / "ttyUSB2").mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(script, "write_value", fake_write)
+    server = FakeGpsd([[tty1], [tty1]], watches=[None, alive(tty2)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server)) == 0
+    post_cycle = _ran(machine)[2:]
+    assert any(line.startswith(f"gpsdctl add {tty2}") for line in post_cycle)
+    assert not any("ttyUSB0" in line for line in post_cycle)
+
+
+def test_usb_power_cycle_resolves_reenumerated_tty_via_updated_gps_symlink(
+    machine: dict[str, Path],
+    usb: dict[str, object],
+    gpsd: list[FakeGpsd],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _receiver(machine["dev"], 0, "ttyACM0")
+    tty0 = str(machine["dev"] / "ttyACM0")
+    tty1 = str(machine["dev"] / "ttyACM1")
+    iface = usb["iface"]
+    assert isinstance(iface, Path)
+
+    def fake_write(path: str, value: str) -> None:
+        if value == "0":
+            (machine["dev"] / "ttyACM0").unlink(missing_ok=True)
+            (machine["dev"] / "gps0").unlink(missing_ok=True)
+        elif value == "1":
+            (machine["dev"] / "ttyACM1").write_text("")
+            (machine["dev"] / "gps0").symlink_to("ttyACM1")
+            tty1_sys = machine["sysfs"] / "class" / "tty" / "ttyACM1"
+            tty1_sys.mkdir(parents=True, exist_ok=True)
+            (tty1_sys / "device").symlink_to(iface)
+
+    monkeypatch.setattr(script, "write_value", fake_write)
+    server = FakeGpsd([[tty0], [tty0]], watches=[None, alive(tty1)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server)) == 0
+    post_cycle = _ran(machine)[2:]
+    assert any(line.startswith(f"gpsdctl add {tty1}") for line in post_cycle)
+
+
+def test_resolve_cycled_tty_rejects_stale_link_pointing_to_other_usb_device(
+    machine: dict[str, Path], usb: dict[str, object]
+) -> None:
+    """If another USB device claims ttyACM0 while /dev/gps0 is still stale,
+    resolve_cycled_tty must reject ttyACM0 and return the cycled device's ttyACM1."""
+    sysfs = machine["sysfs"]
+    other_dev = sysfs / "devices" / "pci0000:00" / "3-5" / "3-5.2"
+    other_iface = other_dev / "3-5.2:1.0"
+    other_iface.mkdir(parents=True)
+    (other_dev / "idVendor").write_text("1234\n")
+    (other_dev / "idProduct").write_text("5678\n")
+    (other_dev / "authorized").write_text("1\n")
+    tty0_link = sysfs / "class" / "tty" / "ttyACM0" / "device"
+    tty0_link.unlink()
+    tty0_link.symlink_to(other_iface)
+
+    iface = usb["iface"]
+    cycled_dev = usb["device"]
+    assert isinstance(iface, Path) and isinstance(cycled_dev, Path)
+    (iface / "tty" / "ttyACM1").mkdir(parents=True)
+    _receiver(machine["dev"], 0, "ttyACM0")
+    (machine["dev"] / "ttyACM1").write_text("")
+
+    resolved = script.resolve_cycled_tty(
+        str(machine["dev"] / "gps0"),
+        str(cycled_dev),
+        machine["dev"],
+        str(sysfs),
+        preferred_iface=iface.name,
+    )
+    assert resolved == str(machine["dev"] / "ttyACM1")
+
+
+def test_usb_power_cycle_restores_power_control_on(
+    machine: dict[str, Path],
+    usb: dict[str, object],
+    gpsd: list[FakeGpsd],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    device = usb["device"]
+    assert isinstance(device, Path)
+    power_dir = device / "power"
+    power_dir.mkdir()
+    power_ctrl = power_dir / "control"
+    power_ctrl.write_text("auto\n")
+
+    _receiver(machine["dev"])
+    tty = str(machine["dev"] / "ttyACM0")
+    server = FakeGpsd([[tty], [tty], None, [tty], alive(tty)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server)) == 0
+    auth = str(device / "authorized")
+    assert _writes(usb) == [(auth, "0"), (auth, "1"), (str(power_ctrl), "on")]
+    assert f"wrote on to {power_ctrl}" in capsys.readouterr().out
+
+
+def test_power_control_write_error_is_logged_and_recovery_continues(
+    machine: dict[str, Path],
+    usb: dict[str, object],
+    gpsd: list[FakeGpsd],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    device = usb["device"]
+    assert isinstance(device, Path)
+    power_ctrl = device / "power" / "control"
+    power_ctrl.parent.mkdir()
+    power_ctrl.write_text("auto\n")
+    node = machine["dev"] / "ttyACM0"
+
+    def flaky_write(path: str, value: str) -> None:
+        if path.endswith("power/control"):
+            raise PermissionError("read-only sysfs")
+        if value == "0":
+            node.unlink(missing_ok=True)
+        else:
+            node.write_text("")
+
+    monkeypatch.setattr(script, "write_value", flaky_write)
+    _receiver(machine["dev"])
+    tty = str(node)
+    server = FakeGpsd([[tty], [tty], None, [tty], alive(tty)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server)) == 0
+    assert f"writing {power_ctrl} failed" in capsys.readouterr().out
+
+
+def test_power_control_symlink_is_refused_by_guard(
+    machine: dict[str, Path],
+    usb: dict[str, object],
+    gpsd: list[FakeGpsd],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    device = usb["device"]
+    assert isinstance(device, Path)
+    victim = tmp_path / "victim"
+    victim.write_text("untouched")
+    power_dir = device / "power"
+    power_dir.mkdir()
+    (power_dir / "control").symlink_to(victim)
+
+    _receiver(machine["dev"])
+    tty = str(machine["dev"] / "ttyACM0")
+    server = FakeGpsd([[tty], [tty], None, [tty], alive(tty)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server)) == 0
+    assert all("power/control" not in p for p, _ in _writes(usb))
+    assert victim.read_text() == "untouched"
+    assert "skipping power/control" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("path", "leaf"),
+    [
+        ("/sys/devices/pci0000:00/3-5.1/power/control", "authorized"),
+        ("/sys/devices/pci0000:00/3-5.1/authorized", "power/control"),
+        ("/sys/devices/pci0000:00/3-5.1/driver/unbind", "driver/unbind"),
+        ("/sys/devices/pci0000:00/3-5.1/../3-5/power/control", "power/control"),
+        ("/sys/devices/pci0000:00/not-usb/power/control", "power/control"),
+        ("/sys/devices/power/control", "power/control"),
+        ("/etc/3-5.1/power/control", "power/control"),
+    ],
+)
+def test_guard_sysfs_leaf_refuses_bad_paths_and_leaves(path: str, leaf: str) -> None:
+    with pytest.raises(ValueError):
+        script.guard_sysfs_leaf(path, "/sys", leaf)
+
+
+def test_guard_sysfs_leaf_accepts_power_control_and_refuses_symlink_dir(tmp_path: Path) -> None:
+    good = "/sys/devices/pci0000:00/3-5/3-5.1/power/control"
+    assert script.guard_sysfs_leaf(good, "/sys", "power/control") == good
+    sysfs = tmp_path / "sys"
+    dev_dir = sysfs / "devices" / "pci0000:00" / "3-5.1"
+    dev_dir.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "control").write_text("auto")
+    (dev_dir / "power").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        script.guard_sysfs_leaf(str(dev_dir / "power" / "control"), str(sysfs), "power/control")
+
+
+def test_settle_window_catches_late_appearing_receiver(
+    machine: dict[str, Path], gpsd: list[FakeGpsd], capsys: pytest.CaptureFixture[str]
+) -> None:
+    tty = str(machine["dev"] / "ttyACM0")
+    server = FakeGpsd([[tty], [tty], alive(tty)])
+    gpsd.append(server)
+
+    def appear() -> None:
+        time.sleep(0.15)
+        _receiver(machine["dev"], 0, "ttyACM0")
+
+    worker = threading.Thread(target=appear, daemon=True)
+    worker.start()
+    try:
+        assert script.main(_argv(machine, server, data_window=5.0, settle_window=2.0)) == 0
+    finally:
+        worker.join(timeout=2.0)
+    assert [line.split()[:3] for line in _ran(machine)] == [
+        ["gpsdctl", "remove", tty],
+        ["gpsdctl", "add", tty],
+    ]
+    assert "during settle window" in capsys.readouterr().out
+
+
+def test_settle_window_exits_0_without_waking_when_no_receiver_appears(
+    machine: dict[str, Path], usb: dict[str, object], capsys: pytest.CaptureFixture[str]
+) -> None:
+    start = time.monotonic()
+    assert script.main(_argv(machine, None, settle_window=0.1)) == 0
+    elapsed = time.monotonic() - start
+    assert elapsed < 1.5
+    assert _ran(machine) == []
+    assert _writes(usb) == []
+    assert "nothing to do" in capsys.readouterr().out
+
+
+def test_default_settle_window_is_three_seconds(
+    machine: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_windows: list[float] = []
+
+    def fake_wait(predicate: object, window: float, *, interval: float = 0.2) -> bool:
+        seen_windows.append(window)
+        return False
+
+    monkeypatch.setattr(script, "wait_for", fake_wait)
+    argv = [
+        "--dev",
+        str(machine["dev"]),
+        "--control-socket",
+        str(machine["control"]),
+        "--log-file",
+        str(machine["runlog"]),
+    ]
+    assert script.main(argv) == 0
+    assert seen_windows == [3.0]
+
+
+def test_control_socket_symlink_and_regular_file_are_refused(
+    machine: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _receiver(machine["dev"])
+    real_sock = tmp_path / "real.sock"
+    os.mknod(real_sock, stat.S_IFSOCK | 0o600)
+    machine["control"].unlink()
+    machine["control"].symlink_to(real_sock)
+    assert script.main(_argv(machine, None)) == 1
+    assert _ran(machine) == []
+    assert "is a symlink" in capsys.readouterr().out
+
+    machine["control"].unlink()
+    machine["control"].write_text("not a socket")
+    assert script.main(_argv(machine, None)) == 1
+    assert _ran(machine) == []
+    assert "is not a socket" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("uid", "mode", "expected_ok", "fragment"),
+    [
+        (0, stat.S_IFSOCK | 0o600, True, "ok"),
+        (1000, stat.S_IFSOCK | 0o600, False, "owned by uid 1000"),
+        (0, stat.S_IFSOCK | 0o660, False, "writable by group or others"),
+        (0, stat.S_IFSOCK | 0o602, False, "writable by group or others"),
+    ],
+)
+def test_control_socket_root_checks_owner_and_write_bits(
+    monkeypatch: pytest.MonkeyPatch,
+    uid: int,
+    mode: int,
+    expected_ok: bool,
+    fragment: str,
+) -> None:
+    fake_stat = os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "lstat", lambda _p: fake_stat)
+    ok, reason = script.control_socket_status("/run/gpsd.sock")
+    assert ok is expected_ok
+    assert fragment in reason
+
+
+def test_is_device_node_rejects_regular_file_fifo_and_symlink_on_real_dev(
+    tmp_path: Path,
+) -> None:
+    reg = tmp_path / "ttyACM0"
+    reg.write_text("")
+    assert script._is_device_node(reg, Path("/dev")) is False
+    assert script._is_device_node(reg, tmp_path) is True
+
+    link = tmp_path / "ttyACM1"
+    link.symlink_to(reg)
+    assert script._is_device_node(link, tmp_path) is False
+
+    fifo = tmp_path / "ttyACM2"
+    os.mkfifo(fifo)
+    assert script._is_device_node(fifo, tmp_path) is False
+
+
+def test_write_value_refuses_symlink_and_fifo(tmp_path: Path) -> None:
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    link = tmp_path / "authorized"
+    link.symlink_to(victim)
+    with pytest.raises(OSError):
+        script.write_value(str(link), "0")
+    assert victim.read_text() == "keep"
+
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError):
+        script.write_value(str(fifo), "0")
+
+
+def test_log_sanitizes_control_characters(
+    machine: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    script.open_log(str(machine["runlog"]))
+    try:
+        script.log("hello\nforged\r\x1b[31m\u0085a\u2028b\u2029world")
+    finally:
+        script.close_log()
+    printed = capsys.readouterr().out.splitlines()
+    logged = machine["runlog"].read_text().splitlines()
+    assert len(printed) == 1
+    assert len(logged) == 1
+    for bad in ("\x1b", "\r", "\u0085", "\u2028", "\u2029"):
+        assert bad not in printed[0]
+        assert bad not in logged[0]
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["--settle-window", "-1"],
+        ["--settle-window", "nan"],
+        ["--settle-window", "inf"],
+        ["--timeout", "0"],
+        ["--gpsd-port", "70000"],
+    ],
+)
+def test_cli_rejects_invalid_bounds(bad_args: list[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        script.main(bad_args)
+    assert excinfo.value.code != 0
+
+
+def test_deeply_nested_json_does_not_crash_devices_or_watch() -> None:
+    """Finding 2 (P1): 10,000 nested JSON arrays fit inside the 64 KiB line cap
+    and raise RecursionError in json.loads(); devices() and watch() must catch
+    it and keep reading without crashing."""
+    nested = (b"[" * 10000) + (b"]" * 10000) + b"\n"
+
+    def _serve_raw(payloads: list[bytes]) -> tuple[socket.socket, int, threading.Thread]:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+
+        def _worker() -> None:
+            for body in payloads:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.recv(1024)
+                    conn.sendall(body)
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        return srv, port, thread
+
+    valid_devices = b'{"class":"DEVICES","devices":[{"path":"/dev/ttyACM0"}]}\n'
+    valid_sky = b'{"class":"SKY","device":"/dev/ttyACM0","satellites":[]}\n'
+    srv, port, thread = _serve_raw([nested + valid_devices, nested, nested + valid_sky, nested])
+    try:
+        assert script.devices("127.0.0.1", port, 2.0) == ["/dev/ttyACM0"]
+        assert script.devices("127.0.0.1", port, 2.0) is None
+        seen = script.watch("127.0.0.1", port, {0: {"/dev/ttyACM0"}}, 2.0)
+        assert 0 in seen
+        assert script.watch("127.0.0.1", port, {0: {"/dev/ttyACM0"}}, 0.5) == {}
+    finally:
+        srv.close()
+        thread.join(timeout=5.0)
+
+
+def test_resolve_cycled_tty_rejects_unproven_link_when_sysfs_device_link_is_absent(
+    machine: dict[str, Path], usb: dict[str, object]
+) -> None:
+    """Finding 3 (F1): if /dev/gps0 points to an existing ttyACM0 whose
+    /sys/class/tty/ttyACM0/device link is absent, resolve_cycled_tty() must
+    fail closed on the unproven symlink and fall through to <usb_dir> sysfs
+    discovery (or return None when none exists under <usb_dir>)."""
+    sysfs = machine["sysfs"]
+    (sysfs / "class" / "tty" / "ttyACM0" / "device").unlink()
+    iface = usb["iface"]
+    cycled_dev = usb["device"]
+    assert isinstance(iface, Path) and isinstance(cycled_dev, Path)
+    _receiver(machine["dev"], 0, "ttyACM0")
+
+    # No tty under <usb_dir>: must fail closed (None), never accept unproven ttyACM0.
+    assert (
+        script.resolve_cycled_tty(
+            str(machine["dev"] / "gps0"),
+            str(cycled_dev),
+            machine["dev"],
+            str(sysfs),
+            preferred_iface=iface.name,
+        )
+        is None
+    )
+
+    # Once <usb_dir> exposes ttyACM1 in sysfs and dev, select ttyACM1.
+    (iface / "tty" / "ttyACM1").mkdir(parents=True)
+    (machine["dev"] / "ttyACM1").write_text("")
+    assert script.resolve_cycled_tty(
+        str(machine["dev"] / "gps0"),
+        str(cycled_dev),
+        machine["dev"],
+        str(sysfs),
+        preferred_iface=iface.name,
+    ) == str(machine["dev"] / "ttyACM1")
+
+
+def test_log_and_devices_handle_unpaired_utf16_surrogates(
+    machine: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding R2-2 (E1): unpaired UTF-16 surrogates from JSON escapes (\\ud800)
+    must not raise UnicodeEncodeError in log() / print()."""
+    buf = io.BytesIO()
+    strict_stdout = io.TextIOWrapper(buf, encoding="utf-8", errors="strict")
+    monkeypatch.setattr(sys, "stdout", strict_stdout)
+
+    script.open_log(str(machine["runlog"]))
+    try:
+        script.log("device=/dev/ttyACM0\ud800")
+    finally:
+        script.close_log()
+    strict_stdout.flush()
+    printed = buf.getvalue().decode("utf-8")
+    assert "device=/dev/ttyACM0" in printed
+    assert "\ud800" not in printed
+
+    # End-to-end with a raw DEVICES reply carrying \ud800 in a device path.
+    _receiver(machine["dev"])
+    tty = str(machine["dev"] / "ttyACM0")
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    responses = [
+        json.dumps({"class": "DEVICES", "devices": [{"path": tty}]}).encode() + b"\r\n",
+        b'{"class":"DEVICES","devices":[{"path":"/dev/ttyACM0\\ud800"}]}\r\n',
+        json.dumps({"class": "SKY", "device": tty, "satellites": []}).encode() + b"\r\n",
+    ]
+    held: list[socket.socket] = []
+
+    def _serve() -> None:
+        for idx, body in enumerate(responses):
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            conn.recv(1024)
+            conn.sendall(body)
+            if idx == 2:
+                held.append(conn)
+            else:
+                conn.close()
+
+    worker = threading.Thread(target=_serve, daemon=True)
+    worker.start()
+    try:
+        argv = _argv(machine, None, data_window=5.0)
+        argv[argv.index("--gpsd-port") + 1] = str(port)
+        assert script.main(argv) == 0
+    finally:
+        srv.close()
+        worker.join(timeout=5.0)
+        for conn in held:
+            conn.close()
+    strict_stdout.flush()
+    assert "gpsd reports 1 device(s):" in buf.getvalue().decode("utf-8")
+
+
+def test_run_handles_invalid_utf8_subprocess_output() -> None:
+    """Finding R2-3 (S1): invalid UTF-8 bytes from a helper subprocess must not
+    raise UnicodeDecodeError."""
+    ok, detail = script.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.buffer.write(b'\\xff\\xfeerr\\n'); sys.exit(1)",
+        ],
+        {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    assert ok is False
+    assert "err" in detail
+    assert "\ufffd" in detail
