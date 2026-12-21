@@ -750,6 +750,8 @@ def test_restart_waits_for_control_socket_and_reregisters_receivers(
 def test_restart_skips_reregister_when_control_socket_never_returns(
     machine: dict[str, Path], gpsd: list[FakeGpsd], capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Fail closed when --control-socket never returns after try-restart, even
+    if a local listener on TCP 2947 answers with a SKY report."""
     _receiver(machine["dev"])
     tty = str(machine["dev"] / "ttyACM0")
     control = machine["control"]
@@ -759,10 +761,36 @@ def test_restart_skips_reregister_when_control_socket_never_returns(
     machine["systemctl"].chmod(0o755)
     server = FakeGpsd([[tty], [], alive(tty)])
     gpsd.append(server)
-    assert script.main(_argv(machine, server, data_window=5.0)) == 0
+    assert script.main(_argv(machine, server, data_window=5.0)) == 1
     ran = _ran(machine)
     assert ran[-1].startswith("systemctl try-restart gpsd.service")
-    assert "did not reappear" in capsys.readouterr().out
+    assert server.asked == 2  # never entered watch() on an unverified socket
+    out = capsys.readouterr().out
+    assert "did not reappear" in out
+    assert "hammunition hardware park gps-receiver" in out
+
+
+def test_restart_fails_closed_when_control_socket_is_replaced_by_symlink(
+    machine: dict[str, Path],
+    gpsd: list[FakeGpsd],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _receiver(machine["dev"])
+    tty = str(machine["dev"] / "ttyACM0")
+    control = machine["control"]
+    real_sock = tmp_path / "other.sock"
+    os.mknod(real_sock, stat.S_IFSOCK | 0o600)
+    machine["systemctl"].write_text(
+        f'#!/bin/sh\necho "systemctl $*" >> {machine["log"]}\n'
+        f'rm -f "{control}"\nln -s "{real_sock}" "{control}"\nexit 0\n'
+    )
+    machine["systemctl"].chmod(0o755)
+    server = FakeGpsd([[tty], [], alive(tty)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server, data_window=5.0)) == 1
+    assert server.asked == 2
+    assert "refused after restart" in capsys.readouterr().out
 
 
 def test_fallback_restart_in_escalation_reregisters_and_recovers(
@@ -871,6 +899,8 @@ def test_usb_power_cycle_resolves_reenumerated_tty_via_updated_gps_symlink(
     _receiver(machine["dev"], 0, "ttyACM0")
     tty0 = str(machine["dev"] / "ttyACM0")
     tty1 = str(machine["dev"] / "ttyACM1")
+    iface = usb["iface"]
+    assert isinstance(iface, Path)
 
     def fake_write(path: str, value: str) -> None:
         if value == "0":
@@ -879,6 +909,9 @@ def test_usb_power_cycle_resolves_reenumerated_tty_via_updated_gps_symlink(
         elif value == "1":
             (machine["dev"] / "ttyACM1").write_text("")
             (machine["dev"] / "gps0").symlink_to("ttyACM1")
+            tty1_sys = machine["sysfs"] / "class" / "tty" / "ttyACM1"
+            tty1_sys.mkdir(parents=True, exist_ok=True)
+            (tty1_sys / "device").symlink_to(iface)
 
     monkeypatch.setattr(script, "write_value", fake_write)
     server = FakeGpsd([[tty0], [tty0]], watches=[None, alive(tty1)])
@@ -1193,3 +1226,81 @@ def test_cli_rejects_invalid_bounds(bad_args: list[str]) -> None:
     with pytest.raises(SystemExit) as excinfo:
         script.main(bad_args)
     assert excinfo.value.code != 0
+
+
+def test_deeply_nested_json_does_not_crash_devices_or_watch() -> None:
+    """Finding 2 (P1): 10,000 nested JSON arrays fit inside the 64 KiB line cap
+    and raise RecursionError in json.loads(); devices() and watch() must catch
+    it and keep reading without crashing."""
+    nested = (b"[" * 10000) + (b"]" * 10000) + b"\n"
+
+    def _serve_raw(payloads: list[bytes]) -> tuple[socket.socket, int, threading.Thread]:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+
+        def _worker() -> None:
+            for body in payloads:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.recv(1024)
+                    conn.sendall(body)
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        return srv, port, thread
+
+    valid_devices = b'{"class":"DEVICES","devices":[{"path":"/dev/ttyACM0"}]}\n'
+    valid_sky = b'{"class":"SKY","device":"/dev/ttyACM0","satellites":[]}\n'
+    srv, port, thread = _serve_raw([nested + valid_devices, nested, nested + valid_sky, nested])
+    try:
+        assert script.devices("127.0.0.1", port, 2.0) == ["/dev/ttyACM0"]
+        assert script.devices("127.0.0.1", port, 2.0) is None
+        seen = script.watch("127.0.0.1", port, {0: {"/dev/ttyACM0"}}, 2.0)
+        assert 0 in seen
+        assert script.watch("127.0.0.1", port, {0: {"/dev/ttyACM0"}}, 0.5) == {}
+    finally:
+        srv.close()
+        thread.join(timeout=5.0)
+
+
+def test_resolve_cycled_tty_rejects_unproven_link_when_sysfs_device_link_is_absent(
+    machine: dict[str, Path], usb: dict[str, object]
+) -> None:
+    """Finding 3 (F1): if /dev/gps0 points to an existing ttyACM0 whose
+    /sys/class/tty/ttyACM0/device link is absent, resolve_cycled_tty() must
+    fail closed on the unproven symlink and fall through to <usb_dir> sysfs
+    discovery (or return None when none exists under <usb_dir>)."""
+    sysfs = machine["sysfs"]
+    (sysfs / "class" / "tty" / "ttyACM0" / "device").unlink()
+    iface = usb["iface"]
+    cycled_dev = usb["device"]
+    assert isinstance(iface, Path) and isinstance(cycled_dev, Path)
+    _receiver(machine["dev"], 0, "ttyACM0")
+
+    # No tty under <usb_dir>: must fail closed (None), never accept unproven ttyACM0.
+    assert (
+        script.resolve_cycled_tty(
+            str(machine["dev"] / "gps0"),
+            str(cycled_dev),
+            machine["dev"],
+            str(sysfs),
+            preferred_iface=iface.name,
+        )
+        is None
+    )
+
+    # Once <usb_dir> exposes ttyACM1 in sysfs and dev, select ttyACM1.
+    (iface / "tty" / "ttyACM1").mkdir(parents=True)
+    (machine["dev"] / "ttyACM1").write_text("")
+    assert script.resolve_cycled_tty(
+        str(machine["dev"] / "gps0"),
+        str(cycled_dev),
+        machine["dev"],
+        str(sysfs),
+        preferred_iface=iface.name,
+    ) == str(machine["dev"] / "ttyACM1")

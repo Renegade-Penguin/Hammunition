@@ -239,7 +239,7 @@ def devices(host: str, port: int, timeout: float) -> list[str] | None:
                         continue
                     try:
                         message = json.loads(line)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(message, dict) or message.get("class") != "DEVICES":
                         continue
@@ -313,7 +313,7 @@ def watch(host: str, port: int, names: dict[int, set[str]], window: float) -> di
                         continue
                     try:
                         message = json.loads(line)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(message, dict):
                         continue
@@ -465,11 +465,11 @@ def resolve_cycled_tty(
 ) -> str | None:
     """Resolve the post-power-cycle device node in ``dev`` for ``link`` / ``usb_dir``.
 
-    Checks ``link`` (``/dev/gpsN``) when it points to a device node in ``dev``
-    belonging to ``usb_dir`` (or with no sysfs tty entry in minimal tests), and
-    checks ``<usb_dir>/*/tty/tty*`` and ``<usb_dir>/*/*/tty/tty*`` so a
-    re-enumerated tty (such as ``ttyACM1`` after ``ttyACM0``) is found even
-    before udev updates ``link``.
+    Accepts ``link`` (``/dev/gpsN``) only when its resolved device node in
+    ``dev`` has an existing ``/sys/class/tty/<tty>/device`` pointing inside
+    ``usb_dir``. Otherwise scans ``<usb_dir>/*/tty/tty*`` and
+    ``<usb_dir>/*/*/tty/tty*`` so a re-enumerated tty (such as ``ttyACM1``
+    after ``ttyACM0``) is found with direct USB device ownership proof.
     """
     dev_root = Path(os.path.realpath(dev))
     usb_real = os.path.realpath(usb_dir)
@@ -482,15 +482,10 @@ def resolve_cycled_tty(
             and _TTY_NAME.fullmatch(resolved.name) is not None
         ):
             tty_dev_link = os.path.join(sysfs, "class", "tty", resolved.name, "device")
-            if os.path.lexists(tty_dev_link):
-                try:
-                    resolved_usb_dir = os.path.dirname(usb_authorized(resolved.name, sysfs))
-                except ValueError:
-                    resolved_usb_dir = None
-                if resolved_usb_dir == usb_real:
+            if os.path.isdir(tty_dev_link):
+                tty_dev_real = os.path.realpath(tty_dev_link)
+                if tty_dev_real == usb_real or tty_dev_real.startswith(usb_real + os.sep):
                     return str(dev / resolved.name)
-            else:
-                return str(dev / resolved.name)
     for name in _sysfs_ttys_under(usb_dir, preferred_iface=preferred_iface):
         candidate = dev_root / name
         if _is_device_node(candidate, dev_root):
@@ -632,7 +627,7 @@ def _run(args: argparse.Namespace) -> int:
         ok, detail = run([args.gpsdctl, "add", path], env)
         log(f"gpsdctl add {path} ({link}): {_outcome(ok, detail)}")
 
-    def restart_and_reregister(why: str | None) -> list[tuple[str, str]] | None:
+    def restart_and_reregister(why: str | None) -> tuple[bool, list[tuple[str, str]]]:
         ok, detail = run([args.systemctl, "try-restart", "gpsd.service"], env)
         if why is not None:
             log(
@@ -642,7 +637,7 @@ def _run(args: argparse.Namespace) -> int:
         else:
             log(f"systemctl try-restart gpsd.service: {_outcome(ok, detail)}")
         if not ok:
-            return None
+            return False, []
         socket_refusal: list[str] = []
 
         def _socket_ready() -> bool:
@@ -660,22 +655,22 @@ def _run(args: argparse.Namespace) -> int:
                 f"{args.control_socket} did not reappear within {args.relist_window:g} s "
                 "after restart; skipping gpsdctl add"
             )
-            return None
+            return False, []
         if socket_refusal:
             log(
                 f"{args.control_socket} refused after restart ({socket_refusal[0]}); "
                 "skipping gpsdctl add"
             )
-            return None
+            return False, []
         current = receivers(dev)
         if not current:
             log("no /dev/gpsN after restart; skipping gpsdctl add")
-            return []
+            return False, []
         for lnk, nd in current:
             target_path = lnk if known is not None and lnk in known else nd
             add_ok, add_detail = run([args.gpsdctl, "add", target_path], env)
             log(f"gpsdctl add {target_path} ({lnk}) after restart: {_outcome(add_ok, add_detail)}")
-        return current
+        return True, current
 
     restarted = False
     after = devices(args.gpsd_host, args.gpsd_port, args.timeout)
@@ -684,9 +679,11 @@ def _run(args: argparse.Namespace) -> int:
     else:
         why = "no answer" if after is None else "no device"
         restarted = True
-        refreshed = restart_and_reregister(why)
-        if refreshed:
-            found = refreshed
+        restart_ok, refreshed = restart_and_reregister(why)
+        if not restart_ok:
+            log(_MANUAL)
+            return 1
+        found = refreshed
 
     def names(link: str, node: str) -> set[str]:
         return {link, node, os.path.realpath(node), os.path.realpath(link)}
@@ -719,8 +716,8 @@ def _run(args: argparse.Namespace) -> int:
             log(f"{tty}: no USB power cycle possible ({exc})")
             if not restarted:
                 restarted = True
-                refreshed = restart_and_reregister(None)
-                if refreshed:
+                restart_ok, refreshed = restart_and_reregister(None)
+                if restart_ok:
                     refreshed_map = dict(refreshed)
                     for idx, (s_link, s_node) in list(silent.items()):
                         updated = refreshed_map.get(s_link, s_node)
