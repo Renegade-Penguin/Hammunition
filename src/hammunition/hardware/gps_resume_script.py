@@ -106,7 +106,10 @@ _LOG: list[int] = []
 
 def _sanitize_log(message: str) -> str:
     safe = message.encode("utf-8", "replace").decode("utf-8")
-    return "".join(" " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in safe)
+    return "".join(
+        " " if ord(ch) < 0x20 or ord(ch) == 0x7F or ch in "\u0085\u2028\u2029" else ch
+        for ch in safe
+    )
 
 
 def open_log(path: str) -> None:
@@ -114,7 +117,7 @@ def open_log(path: str) -> None:
     close_log()
     try:
         fd = os.open(
-            path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644
+            path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
         )
     except OSError:
         return
@@ -503,8 +506,7 @@ def write_value(path: str, value: str) -> None:
     try:
         fd = os.open(
             name,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK,
-            0o644,
+            os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK,
             dir_fd=dir_fd,
         )
     finally:

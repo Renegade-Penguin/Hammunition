@@ -711,8 +711,16 @@ def test_a_write_never_lands_outside_the_fake_tree(
 
 def test_the_real_write_goes_to_a_real_file(machine: dict[str, Path], tmp_path: Path) -> None:
     target = tmp_path / "authorized"
+    target.write_text("1")
     script.write_value(str(target), "0")
     assert target.read_text() == "0"
+
+
+def test_write_value_does_not_create_missing_file(tmp_path: Path) -> None:
+    missing = tmp_path / "authorized"
+    with pytest.raises(FileNotFoundError):
+        script.write_value(str(missing), "0")
+    assert not missing.exists()
 
 
 # ---- the log file beside the journal (issue #177) -------------------------
@@ -1259,14 +1267,16 @@ def test_log_sanitizes_control_characters(
 ) -> None:
     script.open_log(str(machine["runlog"]))
     try:
-        script.log("hello\nforged\r\x1b[31mworld")
+        script.log("hello\nforged\r\x1b[31m\u0085a\u2028b\u2029world")
     finally:
         script.close_log()
     printed = capsys.readouterr().out.splitlines()
     logged = machine["runlog"].read_text().splitlines()
     assert len(printed) == 1
     assert len(logged) == 1
-    assert "\x1b" not in printed[0] and "\r" not in printed[0]
+    for bad in ("\x1b", "\r", "\u0085", "\u2028", "\u2029"):
+        assert bad not in printed[0]
+        assert bad not in logged[0]
 
 
 @pytest.mark.parametrize(
