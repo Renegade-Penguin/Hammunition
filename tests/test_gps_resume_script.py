@@ -12,6 +12,7 @@ symlink to a ``ttyACM0`` file, exactly the shape gpsd's own udev rule makes.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import socket
@@ -333,9 +334,12 @@ def test_a_failed_restart_fails_the_unit(machine: dict[str, Path], gpsd: list[Fa
     assert script.main(_argv(machine, server)) == 1
 
 
-def test_a_failing_gpsdctl_is_logged_and_data_decides_the_exit(
+def test_a_failing_gpsdctl_add_restarts_and_fails_closed_when_still_failing(
     machine: dict[str, Path], gpsd: list[FakeGpsd], capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Finding R2-1 (X1): with a stale control socket where gpsdctl add fails
+    both initially and after restart, a local TCP 2947 listener answering
+    DEVICES + SKY must NOT make the helper exit 0."""
     _receiver(machine["dev"])
     machine["gpsdctl"].write_text(
         f'#!/bin/sh\necho "gpsdctl $*" >> {machine["log"]}\necho "no gpsd" >&2\nexit 1\n'
@@ -343,10 +347,63 @@ def test_a_failing_gpsdctl_is_logged_and_data_decides_the_exit(
     tty = str(machine["dev"] / "ttyACM0")
     server = FakeGpsd([[tty], [tty], alive(tty)])
     gpsd.append(server)
-    assert script.main(_argv(machine, server, data_window=5.0)) == 0
+    assert script.main(_argv(machine, server, data_window=5.0)) == 1
+    ran = _ran(machine)
+    assert any(line.startswith("systemctl try-restart gpsd.service") for line in ran)
+    assert server.asked == 1  # only initial ?DEVICES;; never entered watch()
     out = capsys.readouterr().out
     assert "failed: no gpsd" in out
-    assert server.asked == 3
+    assert "hammunition hardware park gps-receiver" in out
+
+
+def test_a_failing_initial_gpsdctl_add_recovers_when_restart_fixes_it(
+    machine: dict[str, Path], gpsd: list[FakeGpsd]
+) -> None:
+    """If initial gpsdctl add fails but systemctl try-restart fixes gpsd so
+    post-restart gpsdctl add succeeds, watch() runs and exits 0."""
+    _receiver(machine["dev"])
+    flag = machine["log"].parent / "restarted.flag"
+    machine["systemctl"].write_text(
+        f'#!/bin/sh\necho "systemctl $*" >> {machine["log"]}\n: > "{flag}"\nexit 0\n'
+    )
+    machine["systemctl"].chmod(0o755)
+    machine["gpsdctl"].write_text(
+        "#!/bin/sh\n"
+        f'echo "gpsdctl $*" >> {machine["log"]}\n'
+        f'if [ "$1" = "add" ] && [ ! -f "{flag}" ]; then echo "stale sock" >&2; exit 1; fi\n'
+        "exit 0\n"
+    )
+    machine["gpsdctl"].chmod(0o755)
+    tty = str(machine["dev"] / "ttyACM0")
+    server = FakeGpsd([[tty], alive(tty)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server, data_window=5.0)) == 0
+    ran = _ran(machine)
+    assert ran[-2].startswith("systemctl try-restart gpsd.service")
+    assert ran[-1].startswith(f"gpsdctl add {tty}")
+
+
+def test_post_cycle_failing_gpsdctl_add_does_not_trust_watch(
+    machine: dict[str, Path], usb: dict[str, object], gpsd: list[FakeGpsd]
+) -> None:
+    """In USB power-cycle escalation, if gpsdctl add fails after relist timeout,
+    a TCP 2947 SKY reply must NOT mark the receiver recovered."""
+    _receiver(machine["dev"])
+    tty = str(machine["dev"] / "ttyACM0")
+    count_file = machine["log"].parent / "add-count"
+    machine["gpsdctl"].write_text(
+        "#!/bin/sh\n"
+        f'echo "gpsdctl $*" >> {machine["log"]}\n'
+        'if [ "$1" = "add" ]; then\n'
+        f'  if [ -f "{count_file}" ]; then echo "socket broken" >&2; exit 1; fi\n'
+        f'  : > "{count_file}"\n'
+        "fi\n"
+        "exit 0\n"
+    )
+    machine["gpsdctl"].chmod(0o755)
+    server = FakeGpsd([[tty], [tty]], watches=[None, alive(tty)])
+    gpsd.append(server)
+    assert script.main(_argv(machine, server)) == 1
 
 
 def test_no_control_socket_means_no_gpsd_and_nothing_is_run(
@@ -1304,3 +1361,80 @@ def test_resolve_cycled_tty_rejects_unproven_link_when_sysfs_device_link_is_abse
         str(sysfs),
         preferred_iface=iface.name,
     ) == str(machine["dev"] / "ttyACM1")
+
+
+def test_log_and_devices_handle_unpaired_utf16_surrogates(
+    machine: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding R2-2 (E1): unpaired UTF-16 surrogates from JSON escapes (\\ud800)
+    must not raise UnicodeEncodeError in log() / print()."""
+    buf = io.BytesIO()
+    strict_stdout = io.TextIOWrapper(buf, encoding="utf-8", errors="strict")
+    monkeypatch.setattr(sys, "stdout", strict_stdout)
+
+    script.open_log(str(machine["runlog"]))
+    try:
+        script.log("device=/dev/ttyACM0\ud800")
+    finally:
+        script.close_log()
+    strict_stdout.flush()
+    printed = buf.getvalue().decode("utf-8")
+    assert "device=/dev/ttyACM0" in printed
+    assert "\ud800" not in printed
+
+    # End-to-end with a raw DEVICES reply carrying \ud800 in a device path.
+    _receiver(machine["dev"])
+    tty = str(machine["dev"] / "ttyACM0")
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    responses = [
+        json.dumps({"class": "DEVICES", "devices": [{"path": tty}]}).encode() + b"\r\n",
+        b'{"class":"DEVICES","devices":[{"path":"/dev/ttyACM0\\ud800"}]}\r\n',
+        json.dumps({"class": "SKY", "device": tty, "satellites": []}).encode() + b"\r\n",
+    ]
+    held: list[socket.socket] = []
+
+    def _serve() -> None:
+        for idx, body in enumerate(responses):
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            conn.recv(1024)
+            conn.sendall(body)
+            if idx == 2:
+                held.append(conn)
+            else:
+                conn.close()
+
+    worker = threading.Thread(target=_serve, daemon=True)
+    worker.start()
+    try:
+        argv = _argv(machine, None, data_window=5.0)
+        argv[argv.index("--gpsd-port") + 1] = str(port)
+        assert script.main(argv) == 0
+    finally:
+        srv.close()
+        worker.join(timeout=5.0)
+        for conn in held:
+            conn.close()
+    strict_stdout.flush()
+    assert "gpsd reports 1 device(s):" in buf.getvalue().decode("utf-8")
+
+
+def test_run_handles_invalid_utf8_subprocess_output() -> None:
+    """Finding R2-3 (S1): invalid UTF-8 bytes from a helper subprocess must not
+    raise UnicodeDecodeError."""
+    ok, detail = script.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.buffer.write(b'\\xff\\xfeerr\\n'); sys.exit(1)",
+        ],
+        {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    assert ok is False
+    assert "err" in detail
+    assert "\ufffd" in detail

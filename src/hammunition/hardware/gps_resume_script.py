@@ -105,7 +105,8 @@ _LOG: list[int] = []
 
 
 def _sanitize_log(message: str) -> str:
-    return "".join(" " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in message)
+    safe = message.encode("utf-8", "replace").decode("utf-8")
+    return "".join(" " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in safe)
 
 
 def open_log(path: str) -> None:
@@ -264,6 +265,8 @@ def run(argv: list[str], env: dict[str, str]) -> tuple[bool, str]:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             env=env,
         )
@@ -619,21 +622,21 @@ def _run(args: argparse.Namespace) -> int:
 
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "GPSD_SOCKET": args.control_socket}
     known = devices(args.gpsd_host, args.gpsd_port, args.timeout)
+    any_add_failed = False
     for link, node in found:
         path = link if known is not None and link in known else node
         if known is None or path in known:
             ok, detail = run([args.gpsdctl, "remove", path], env)
             log(f"gpsdctl remove {path} ({link}): {_outcome(ok, detail)}")
         ok, detail = run([args.gpsdctl, "add", path], env)
+        if not ok:
+            any_add_failed = True
         log(f"gpsdctl add {path} ({link}): {_outcome(ok, detail)}")
 
-    def restart_and_reregister(why: str | None) -> tuple[bool, list[tuple[str, str]]]:
+    def restart_and_reregister(prefix: str | None) -> tuple[bool, list[tuple[str, str]]]:
         ok, detail = run([args.systemctl, "try-restart", "gpsd.service"], env)
-        if why is not None:
-            log(
-                f"gpsd gave {why} to ?DEVICES; systemctl try-restart gpsd.service: "
-                f"{_outcome(ok, detail)}"
-            )
+        if prefix is not None:
+            log(f"{prefix}; systemctl try-restart gpsd.service: {_outcome(ok, detail)}")
         else:
             log(f"systemctl try-restart gpsd.service: {_outcome(ok, detail)}")
         if not ok:
@@ -666,24 +669,37 @@ def _run(args: argparse.Namespace) -> int:
         if not current:
             log("no /dev/gpsN after restart; skipping gpsdctl add")
             return False, []
+        all_added = True
         for lnk, nd in current:
             target_path = lnk if known is not None and lnk in known else nd
             add_ok, add_detail = run([args.gpsdctl, "add", target_path], env)
             log(f"gpsdctl add {target_path} ({lnk}) after restart: {_outcome(add_ok, add_detail)}")
+            if not add_ok:
+                all_added = False
+        if not all_added:
+            return False, []
         return True, current
 
     restarted = False
-    after = devices(args.gpsd_host, args.gpsd_port, args.timeout)
-    if after:
-        log(f"gpsd reports {len(after)} device(s): {', '.join(after)}")
-    else:
-        why = "no answer" if after is None else "no device"
+    if any_add_failed:
         restarted = True
-        restart_ok, refreshed = restart_and_reregister(why)
+        restart_ok, refreshed = restart_and_reregister("gpsdctl add failed")
         if not restart_ok:
             log(_MANUAL)
             return 1
         found = refreshed
+    else:
+        after = devices(args.gpsd_host, args.gpsd_port, args.timeout)
+        if after:
+            log(f"gpsd reports {len(after)} device(s): {', '.join(after)}")
+        else:
+            why = "no answer" if after is None else "no device"
+            restarted = True
+            restart_ok, refreshed = restart_and_reregister(f"gpsd gave {why} to ?DEVICES")
+            if not restart_ok:
+                log(_MANUAL)
+                return 1
+            found = refreshed
 
     def names(link: str, node: str) -> set[str]:
         return {link, node, os.path.realpath(node), os.path.realpath(link)}
@@ -788,12 +804,14 @@ def _run(args: argparse.Namespace) -> int:
                     f"{args.control_socket} refused ({sock_reason}); "
                     f"skipping gpsdctl add {new_node}"
                 )
-            else:
-                ok, detail = run([args.gpsdctl, "add", new_node], env)
-                log(
-                    f"gpsd did not list {new_node} within {args.relist_window:g} s; "
-                    f"gpsdctl add: {_outcome(ok, detail)}"
-                )
+                continue
+            ok, detail = run([args.gpsdctl, "add", new_node], env)
+            log(
+                f"gpsd did not list {new_node} within {args.relist_window:g} s; "
+                f"gpsdctl add: {_outcome(ok, detail)}"
+            )
+            if not ok:
+                continue
         else:
             log(f"gpsd lists {new_node}")
         if i in check("data check after the cycle", {i: (link, new_node)}):
